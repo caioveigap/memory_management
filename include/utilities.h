@@ -4,6 +4,7 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <stdbool.h> // Faltava incluir stdbool.h para o tipo 'bool'
+#include <assert.h>
 
 /* ==============================
 FUNÇÕES UTILITÁRIAS + DEBUG
@@ -18,7 +19,23 @@ typedef uint64_t u64;
 typedef float f32;
 typedef double f64;
 
-// Adicionado 'static inline' em todas as funções abaixo:
+#define print_size(type) printf("Size of " #type ": %zu bytes\n", sizeof(type))
+#define Killobytes(n) (n * 1024)
+#define Megabytes(n) (n * 1024 * 1024)
+
+#define List_Insert(list_ptr, new_node) \
+    do { \
+        if ((list_ptr) == NULL) { \
+            (new_node)->next = NULL; \
+            (new_node)->prev = NULL; \
+            (list_ptr) = (new_node); \
+        } else { \
+            (new_node)->next = (list_ptr); \
+            (new_node)->prev = NULL; \
+            (list_ptr)->prev = (new_node); \
+            (list_ptr) = (new_node); \
+        } \
+    } while(0)
 
 static inline void print_addr(void *ptr, char *label) {
     printf("%s Address: %ld\n", label, (uintptr_t)ptr);
@@ -29,14 +46,8 @@ static inline bool is_power_of_two(size_t x) {
 }
 
 static inline size_t align_size(size_t size, size_t alignment) {
-    size_t aligned_size = size; // Simplificação da lógica inicial
-    if (aligned_size < sizeof(void*)) aligned_size = sizeof(void*);
-
-    size_t remainder = aligned_size % alignment;
-    if (remainder != 0) {
-        aligned_size += alignment - remainder;
-    }
-    return aligned_size;
+    assert((alignment != 0) && ((alignment & (alignment - 1)) == 0) && "alignment must be power of 2");
+    return ((size + (alignment - 1)) & ~(alignment-1));
 }
 
 static inline void *align_ptr(void *ptr, size_t alignment) {

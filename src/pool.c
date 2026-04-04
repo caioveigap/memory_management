@@ -79,7 +79,7 @@ Allocator *allocator_create() {
     allocator->total_memory = 0;
 
     // Init generic pools
-    size_t pool_block_size = 8;
+    size_t pool_block_size = MIN_ALLOCATION_SIZE;
     size_t pool_alignment = 8;
 
     for (size_t i = 0; i < MAX_GENERIC_POOLS; i++) {

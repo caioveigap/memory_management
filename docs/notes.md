@@ -1,5 +1,12 @@
 # DevLog - Alocador Dinâmico
 
+## ToDo
+
+- [ ] Fazer split dos blocos de memória
+- [ ] Adicionar o Remainder na Bin correta
+- [ ] Busca dos blocos nas Large Bins
+- [ ] 
+
 ## Recursos Úteis
 
 **Artigo:** [Types of memory allocators](https://www.gingerbill.org/series/memory-allocation-strategies/)
@@ -15,6 +22,8 @@
 **Artigo**: [Untangling Lifetimes: The Arena Allocator](https://www.rfleury.com/p/untangling-lifetimes-the-arena-allocator)
 
 **Artigo**: [Dynamic Storage Allocation: A Survey and Critical Review](../../articles/dynamic%20memory%20allocation%20survey.pdf)
+
+**Artigo**: [Ptmalloc - The GNU Allocator: A Deep Gothrough on How Malloc & Free Work](https://4xura.com/binex/ptmalloc-the-gnu-allocator-a-deep-gothrough-on-how-malloc-free-works/)
 
 **Vídeo**: [Writing My Own Malloc - Tsoding](https://www.youtube.com/watch?v=sZ8GJ1TiMdk&t=57s)
 
@@ -140,18 +149,8 @@ Acima do gerentes de páginas do backend, haverão seus "clientes", que são os 
 Cada um deles irá requisitar memória para o gerente, e irão administrar essa memória conforme suas políticas.<br>
 **As requisições que cada mecanismo fazer devem ser extritamente em múltiplos das páginas (1, 2, 4, 8... páginas).**
 
-#### <u>Large Heap</u>:
-O Heap Allocator tem o principal objetivo de cuidar de alocações grandes, maiores que 512 bytes, apesar de não ser exatamente proíbido alocar objetos menores.<br>
-Como as alocações dos 3 mecanismos de alocação ficarão conjuntas em memória, é uma boa prática tentar deixar as alocações do Large-Heap juntas em memória, pois<br>
-ele aloca objetos de forma contínua. Por este motivo, o alocador Large-Heap gerencia sua memória em regiões, chamadas `Chuncks`.<br>
-Toda vez que o Large-Heap pedir memória ao backend, irá alocar em chuncks, de no mínimo 32KB (8 páginas). Isso fará com que os objetos alocados pelo Heap-Allocator<br> 
-fiquem em memória contínua, o que aumenta a performance devido a localidade.<br>
-O maior chunck que o Large-Heap pode requisitar ao backend é de 128KB, acima disso, a alocação requisitada será atendida diretamente pelo SO (mmaped).
 
-Os chunks devem guardar informações sobre a quantidade de memória utilizada, o ponteiro para a região de memória, e a capacidade total. <br>
-Se um chunck ficar livre, pode ser devolvido ao backend.
-
-#### <u>Pool</u>:
+### <u>Pool Allocator</u>:
 A Pool servirá para alocações pequenas, de no máximo 512 bytes. A Pool divide uma região de memória em blocos de tamanho `block_size`.<br>
 Cada Pool possui regiões de memória que por sua vez possuem os blocos livres, cada região de memória é de tamanho **PAGE_SIZE**. Assim, a Pool guarda<br>
 uma lista das regiões que ela gerencia, podendo aumentar dinâmicamente.
@@ -178,7 +177,43 @@ typedef struct Page_Descriptor {
 Quando um ponteiro (void *ptr) precisa ser liberado, basta encontrar seu descritor chamando `Page_Descriptor *get_descriptor(void *ptr)`, <br>
 e encontrar o chunck que o ponteiro pertence. Depois basta inserir o novo bloco livre na free_list do Chunck.
 
-#### <u>Arena</u>:
+
+### <u>Heap Allocator</u>:
+O Heap Allocator é o alocador genérico, que atende qualquer tamanho de requisição, até no máximo 128KB.<br>
+O alocador deve guardar `Bins` que começam em 16 bytes e crescem exponencialmente (16b, 32b, 64b, 128b, 256b, ..., 64kb,  128kb).<br>
+
+Explicação de como o Heap Allocator aloca, organiza, e libera memória:<br>
+Primeiramente, o alocador deve requisitar um Chunck de memória ao Backend. (128KB)<br>
+
+
+#### Bloco:
+O header de um bloco de memória alocado possui:
+* Tamanho do bloco
+* Tamanho do bloco anterior
+
+O bloco livre também possui:
+* Ponteiro para próximo bloco livre
+* Ponteiro para o bloco anterior
+
+#### Lógica do gerenciamento dos blocos de memória:<br>
+* Requisição de memória:<br>
+1 - O sistema faz uma requisição ao backend de um chunk de 256KB.<br>
+    1.1 - O chunk é adicionado à lista encadeada de chunks (Heap_Chunk *chunks). -> -> Funções: insert_chunk(chunk)<br>
+2 - O chunk é convertido em um bloco de aproximadamente 256KB, e adicionado na bin correspondente.<br>
+    2.1 - O sistema chama uma função para encontrar a bin ideal, que no caso, é a última bin -> Funções: get_bin_index(size)<br>
+    2.2 - Agora, o alocador possui memória pronto para ser usada.
+
+* Alocação de memória:<br>
+3 - O usuário pede **size** bytes ao alocador.<br>
+    3.1 -  O sistema verifica se a a quantidade de bytes pedida é menor que 128KB.<br>
+4 - O sistema encontra a bin que corresponde a **size** bytes.
+    4.1 - Se estiver vazia, o sistema procura pela próxima bin vazia, e deve fazer as seguintes operações:<br>
+      * Pegar o primeiro bloco da lista.<br>
+      * Dividir o bloco em: [Bloco requisitado (**size** bytes)] -- [Bloco restante (**block_size** bytes - **size** bytes)]<br>
+      * Se o tamanho do bloco restante for menor que o tamanho mínimo da bin, adicionar bloco na bin correta.<br>
+
+
+### <u>Arena Allocator</u>:
 A Arena é um mecanismo que aloca um espaço de memória contínua, e realiza alocações sequencialmente, sem possibilidade de liberar "blocos" memória.<br>
 Para uma Arena ser realocada, deve verificar se ainda há espaço sobrando nas páginas que alocou. Isso porque ao criar uma Arena, o tamanho pedido<br>
 pode não ser múltiplo **PAGE_SIZE**, fazendo com que o gerente backend aloque mais página do que o pedido. Ex: Se o usuário criar uma Arena de 10KB, <br>

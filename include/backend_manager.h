@@ -4,8 +4,8 @@
 
 
 #define PAGE_SIZE 4096
-#define RESERVED_MEMORY_REGION_SIZE (size_t)(1024 * 1024 * 2)
-#define MAX_BIN_ORDER 5 // Tamanho máximo da Bin é de 256 KB
+#define RESERVED_MEMORY_REGION_SIZE (size_t)Megabytes(64)
+#define MAX_BIN_ORDER 6 // Tamanho máximo da Bin é de 256 KB
 #define MAX_DEFAULT_ALLOCATION_SIZE (PAGE_SIZE * (1 << MAX_BIN_ORDER))
 #define HUGE_MAGIC_NUMBER 0xF22CAA33CE
 #define DEFAULT_ALIGNMENT (2 * sizeof(void*))

@@ -5,7 +5,7 @@
 
 #include "../include/backend_manager.h"
 
-#define POOL_ALLOCATION_LIMIT 32
+#define MIN_ALLOCATION_SIZE 8
 #define MAX_GENERIC_POOLS 7
 #define MAX_CUSTOM_POOLS 32
 #define MAX_HEAP_SIZE 1024 * 1024 * 64
