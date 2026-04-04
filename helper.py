@@ -3,7 +3,7 @@
 size = 16
 bin_sizes = []
 
-bin_index = 1
+bin_index = 0
 
 for i in range(0, 31):
     size += 16

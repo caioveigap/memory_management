@@ -1,6 +1,7 @@
 #include <stdio.h>
 #include "../include/backend_manager.h"
 #include "../include/utilities.h"
+#include <string.h>
 
 /* ======================================================
     CONSTANTES E MACROS
@@ -9,7 +10,7 @@
 #define MIN_HEAP_BLOCK_SIZE 32
 #define HEAP_CHUNK_SIZE (size_t)Killobytes(256)
 #define HEAP_ALLOCATION_SIZE_LIMIT (size_t)Killobytes(128)
-#define TOTAL_BINS 40
+#define TOTAL_BINS 49
 #define MAX_SMALL_BIN_SIZE 512
 #define SMALL_BIN_COUNT 31
 #define SMALL_BIN_STEP 16
@@ -66,11 +67,11 @@ typedef struct Heap_Allocator {
 } Heap_Allocator;
 
 // ESTADO GLOBAL
-static Heap_Allocator *global_heap_alloc = NULL;
+static Heap_Allocator *g_allocator = NULL;
 
 
 /* ======================================================
-    PROTÓTIPOS (Declarações antecipadas p/ o Compilador)
+    DECLARAÇÕES
 ======================================================
 */
 static int get_bin_index(size_t size);
@@ -80,6 +81,7 @@ static void remove_block_from_bin(int bin_index, Heap_Free_Block *block);
 static void insert_block_into_bin(Heap_Free_Block *block);
 static inline Heap_Free_Block* get_next_adjacent_block(Heap_Free_Block *block);
 static void insert_chunk(Heap_Chunk *new_chunk);
+void debug_dump_block(Heap_Free_Block *block, const char *label);
 void heap_init();
 int heap_grow();
 
@@ -90,25 +92,46 @@ int heap_grow();
 */
 
 void heap_init() {
-    void *root_mem = backend_alloc(PAGE_SIZE, OWNER_HEAP);
+    Heap_Chunk *first_chunk = (Heap_Chunk*)backend_alloc(HEAP_CHUNK_SIZE, OWNER_HEAP);
+    // void *root_mem = backend_alloc(PAGE_SIZE, OWNER_HEAP);
 
-    if (root_mem == NULL) {
+    if (first_chunk == NULL) {
         fprintf(stderr, "Error: Could not initialize heap allocator");
-        return;
+        return;        
     }
 
-    global_heap_alloc = (Heap_Allocator*)root_mem;
-    global_heap_alloc->chunks = NULL;
-    global_heap_alloc->total_bytes_allocated = 0;
-    global_heap_alloc->bin_bitmap = 0;
+    first_chunk->capacity = HEAP_CHUNK_SIZE;
+    first_chunk->prev = NULL;
+    first_chunk->next = NULL;
 
-    for (size_t i = 0; i < TOTAL_BINS; i++) {
-        global_heap_alloc->bins[i] = NULL;
+    void *data_start = (char*)first_chunk + sizeof(Heap_Chunk);
+
+    g_allocator = (Heap_Allocator*)data_start;
+
+    g_allocator->chunks = first_chunk;
+    g_allocator->total_bytes_allocated = HEAP_CHUNK_SIZE;
+    g_allocator->bin_bitmap = 0;
+    for (int i = 0; i < TOTAL_BINS; i++) {
+        g_allocator->bins[i] = NULL;
     }
+
+    Heap_Free_Block *first_block = (Heap_Free_Block*)((char*)data_start + sizeof(Heap_Allocator));
+    size_t free_size = first_chunk->capacity - sizeof(Heap_Chunk) - sizeof(Heap_Allocator) - sizeof(Heap_Block_Header);
+
+    first_block->header.prev_size = 0;
+    first_block->header.size = free_size;
+    SET_PREV_INUSE(first_block->header);
+
+    Heap_Block_Header *epilogue = (Heap_Block_Header*)((char*)first_block + free_size);
+    epilogue->size = 0; // Tamanho 0 serve como barreira visual e técnica
+    SET_ALLOCATED(*epilogue);
+
+    insert_footer(first_block);
+    insert_block_into_bin(first_block);
 }
 
 void* heap_alloc(size_t size) {
-    if (global_heap_alloc == NULL) {
+    if (g_allocator == NULL) {
         heap_init();
     }
 
@@ -126,7 +149,7 @@ void* heap_alloc(size_t size) {
 
         if (target_bin == -1) break;
 
-        victim = global_heap_alloc->bins[target_bin];
+        victim = g_allocator->bins[target_bin];
 
         if (target_bin >= SMALL_BIN_COUNT && target_bin == ideal_bin) {
             while (victim != NULL && (GET_SIZE(victim->header) < request_size)) {
@@ -166,6 +189,7 @@ void* heap_alloc(size_t size) {
         SET_PREV_INUSE(remainder->header);
         
         insert_footer(remainder);
+        // debug_dump_block(remainder, "Remainder footer");
         insert_block_into_bin(remainder);
     } else {
         request_size = victim_size;
@@ -177,6 +201,10 @@ void* heap_alloc(size_t size) {
 
     return (void*)((char*)victim + sizeof(Heap_Block_Header));
 }
+
+// void heap_free(void *ptr) {
+    
+// }
 
 // Lembre-se de atualizar o protótipo lá em cima também: int heap_grow();
 
@@ -198,12 +226,12 @@ int heap_grow() {
     new_block->header.size = new_chunk->capacity - sizeof(Heap_Chunk);
     
     // A flag PREV_INUSE deve ser ligada, pois não há memória "antes" do chunk
-    SET_FLAGS(new_block->header, FLAG_PREV_INUSE);
+    SET_PREV_INUSE(new_block->header);
 
     insert_footer(new_block);
     insert_block_into_bin(new_block);
 
-    global_heap_alloc->total_bytes_allocated += HEAP_CHUNK_SIZE;
+    g_allocator->total_bytes_allocated += HEAP_CHUNK_SIZE;
     
     return 1; // Sucesso!
 }
@@ -226,13 +254,13 @@ static inline Heap_Free_Block* get_next_adjacent_block(Heap_Free_Block *block) {
 
 static void remove_block_from_bin(int bin_index, Heap_Free_Block *block) {
     if (block->prev) block->prev->next = block->next;
-    else global_heap_alloc->bins[bin_index] = block->next;
+    else g_allocator->bins[bin_index] = block->next;
 
     if (block->next) block->next->prev = block->prev;
 
     // Acessa o bitmap global diretamente
-    if (global_heap_alloc->bins[bin_index] == NULL) {
-        CLEAR_BIN(global_heap_alloc->bin_bitmap, bin_index);
+    if (g_allocator->bins[bin_index] == NULL) {
+        CLEAR_BIN(g_allocator->bin_bitmap, bin_index);
     }
 }
 
@@ -240,17 +268,17 @@ static void insert_block_into_bin(Heap_Free_Block *block) {
     size_t size = GET_SIZE(block->header);
     int bin_index = get_bin_index(size);
 
-    block->next = global_heap_alloc->bins[bin_index];
+    block->next = g_allocator->bins[bin_index];
     block->prev = NULL;
 
-    if (global_heap_alloc->bins[bin_index]) {
-        global_heap_alloc->bins[bin_index]->prev = block;
+    if (g_allocator->bins[bin_index]) {
+        g_allocator->bins[bin_index]->prev = block;
     }
     
-    global_heap_alloc->bins[bin_index] = block;
+    g_allocator->bins[bin_index] = block;
     
     // Acessa o bitmap global diretamente
-    SET_BIN(global_heap_alloc->bin_bitmap, bin_index);
+    SET_BIN(g_allocator->bin_bitmap, bin_index);
 }
 
 static int get_bin_index(size_t size) {
@@ -263,7 +291,7 @@ static int get_bin_index(size_t size) {
 }
 
 static int find_next_populated_bin(int ideal_index) {
-    u64 binmap_search = global_heap_alloc->bin_bitmap;
+    u64 binmap_search = g_allocator->bin_bitmap;
     int i = ideal_index;
     for (; i < TOTAL_BINS; i++) {
         if (BIN_AT(binmap_search, i)) return i;
@@ -272,33 +300,69 @@ static int find_next_populated_bin(int ideal_index) {
 }
 
 static void insert_chunk(Heap_Chunk *new_chunk) {
-    if (global_heap_alloc->chunks == NULL) {
+    if (g_allocator->chunks == NULL) {
         new_chunk->prev = NULL;
         new_chunk->next = NULL;
-        global_heap_alloc->chunks = new_chunk;
+        g_allocator->chunks = new_chunk;
     } else {
-        new_chunk->next = global_heap_alloc->chunks;
+        new_chunk->next = g_allocator->chunks;
         new_chunk->prev = NULL;
-        global_heap_alloc->chunks->prev = new_chunk;
-        global_heap_alloc->chunks = new_chunk;
+        g_allocator->chunks->prev = new_chunk;
+        g_allocator->chunks = new_chunk;
     }
+}
+
+void debug_dump_block(Heap_Free_Block *block, const char *label) {
+    if (!block) return;
+
+    size_t raw_size = block->header.size;
+    size_t real_size = GET_SIZE(block->header);
+    int is_alloc = (raw_size & FLAG_IS_ALLOCATED) != 0;
+    int prev_inuse = (raw_size & FLAG_PREV_INUSE) != 0;
+
+    printf("\n=== DUMP DO BLOCO: %s ===\n", label);
+    printf("Endereco Base:   %p\n", (void*)block);
+    printf("Tamanho Real:    %zu bytes\n", real_size);
+    printf("Flags:           [ %s | %s ]\n", 
+           is_alloc ? "ALLOCATED" : "FREE", 
+           prev_inuse ? "PREV_INUSE" : "PREV_FREE");
+
+    // Imprime o HEADER cru (Hexadecimal)
+    printf("Header Memoria:  [prev_size: 0x%zx] [size: 0x%zx]\n", 
+           block->header.prev_size, block->header.size);
+
+    // Se estiver livre, o Footer DEVE existir e ser igual ao real_size
+    if (!is_alloc) {
+        size_t *footer = (size_t*)((char*)block + real_size - sizeof(size_t));
+        printf("Footer Endereco: %p\n", (void*)footer);
+        printf("Footer Valor:    %zu (0x%zx)\n", *footer, *footer);
+        
+        if (*footer != real_size) {
+            printf("!!! ALERTA: CORRUPCAO DE FOOTER !!!\n");
+        }
+    }
+    printf("==================================\n");
 }
 
 /* ======================================================
     MAIN (Testes)
 ======================================================
 */
+
+struct Object {
+    char bytes[48];
+};
+
 int main() {
     backend_init(Megabytes(1));
     heap_init();
 
-    int *arr = heap_alloc((10 * sizeof(int)));
+    struct Object *pointers[10000];
+    char *default_string = "ALLOCATED";
+    for (int i = 0; i < 10000; i++) {
+        pointers[i] = heap_alloc(sizeof(struct Object));
 
-    if (arr != NULL) {
-        arr[3] = 16;
-        printf("arr[3]: %d\n", arr[3]);
-    } else {
-        printf("Alocação falhou!\n");
+        memcpy(pointers[i]->bytes, default_string, 10);
     }
 
     return 0;
