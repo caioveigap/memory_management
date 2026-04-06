@@ -38,7 +38,7 @@ typedef double f64;
     } while(0)
 
 static inline void print_addr(void *ptr, char *label) {
-    printf("%s Address: %ld\n", label, (uintptr_t)ptr);
+    printf("%s %p\n", label, ptr);
 }
 
 static inline bool is_power_of_two(size_t x) {

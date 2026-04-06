@@ -2,10 +2,7 @@
 
 ## ToDo
 
-- [ ] Fazer split dos blocos de memória
-- [ ] Adicionar o Remainder na Bin correta
-- [ ] Busca dos blocos nas Large Bins
-- [ ] 
+- [ ] função heap_free
 
 ## Recursos Úteis
 

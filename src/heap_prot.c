@@ -20,11 +20,11 @@
 #define SET_BIN(binmap, index) ((binmap) |= (1ULL << (index)))
 #define CLEAR_BIN(binmap, index) ((binmap) &= ~(1ULL << (index)))
 
-#define SIZE_MASK (~0x1FULL) // Zera os 5 últimos bits
+#define SIZE_MASK (~0xFULL) // Zera os 5 últimos bits
 #define GET_SIZE(header) (size_t)((header).size & SIZE_MASK)
 #define GET_FLAGS(header) (size_t)((header).size & ~(SIZE_MASK))
 #define SET_FLAGS(header, flags) ((header).size |= (flags))
-#define CLEAR_FLAGS(header, flags) ((header).size &= ~(flags))
+#define CLEAR_FLAGS(header) ((header).size &= SIZE_MASK)
 
 // FLAGS DE CONTROLE
 #define FLAG_PREV_INUSE 0x01
@@ -34,6 +34,7 @@
 #define SET_PREV_INUSE(header) ((header).size |= FLAG_PREV_INUSE)
 #define CLEAR_PREV_INUSE(header) ((header).size &= ~(FLAG_PREV_INUSE))
 #define HAS_PREV_INUSE(header) ((header).size & FLAG_PREV_INUSE)
+#define IS_ALLOCATED(header) ((header).size & FLAG_IS_ALLOCATED)
 #define SET_ALLOCATED(header)  ((header).size |= FLAG_IS_ALLOCATED)
 #define CLEAR_ALLOCATED(header)((header).size &= ~(FLAG_IS_ALLOCATED))
 
@@ -76,7 +77,6 @@ static Heap_Allocator *g_allocator = NULL;
 */
 static int get_bin_index(size_t size);
 static int find_next_populated_bin(int ideal_index);
-static void insert_footer(Heap_Free_Block *block);
 static void remove_block_from_bin(int bin_index, Heap_Free_Block *block);
 static void insert_block_into_bin(Heap_Free_Block *block);
 static inline Heap_Free_Block* get_next_adjacent_block(Heap_Free_Block *block);
@@ -126,7 +126,6 @@ void heap_init() {
     epilogue->size = 0; // Tamanho 0 serve como barreira visual e técnica
     SET_ALLOCATED(*epilogue);
 
-    insert_footer(first_block);
     insert_block_into_bin(first_block);
 }
 
@@ -188,8 +187,8 @@ void* heap_alloc(size_t size) {
         remainder->header.size = remainder_size;
         SET_PREV_INUSE(remainder->header);
         
-        insert_footer(remainder);
-        // debug_dump_block(remainder, "Remainder footer");
+        Heap_Free_Block *next_adj = get_next_adjacent_block(remainder);
+        next_adj->header.size = remainder_size;
         insert_block_into_bin(remainder);
     } else {
         request_size = victim_size;
@@ -198,15 +197,49 @@ void* heap_alloc(size_t size) {
     }
 
     SET_ALLOCATED(victim->header);
-
+    debug_dump_block(victim, "block stats:");
     return (void*)((char*)victim + sizeof(Heap_Block_Header));
 }
 
-// void heap_free(void *ptr) {
-    
-// }
+// TODO: heap_free()
 
-// Lembre-se de atualizar o protótipo lá em cima também: int heap_grow();
+void heap_free(void *ptr) {
+    if (ptr == NULL) return;
+
+    Heap_Free_Block *freed_block = (Heap_Free_Block*)((char*)ptr - sizeof(Heap_Block_Header));
+    Heap_Free_Block *new_block = freed_block;
+
+    size_t freed_size = GET_SIZE(freed_block->header);
+    size_t final_size = freed_size;
+
+    if (HAS_PREV_INUSE(freed_block->header) == 0) {
+        size_t prev_size = freed_block->header.prev_size;
+        Heap_Free_Block *prev_block = (Heap_Free_Block*)((char*)freed_block - prev_size);
+
+        final_size += prev_size;
+        new_block = prev_block;
+    }
+
+    Heap_Free_Block *next_block = get_next_adjacent_block(freed_block);
+
+    if ((GET_FLAGS(next_block->header) & FLAG_IS_ALLOCATED) == 0) {
+        size_t next_size = GET_SIZE(next_block->header);
+
+        remove_block_from_bin(get_bin_index(next_size), next_block);
+
+        final_size += next_size;
+    }
+
+    size_t old_flags = GET_FLAGS(new_block->header);
+    new_block->header.size = final_size | (old_flags & ~(FLAG_IS_ALLOCATED));
+
+    Heap_Free_Block *new_next_adjacent = get_next_adjacent_block(new_block);
+
+    CLEAR_PREV_INUSE(new_next_adjacent->header);
+    new_next_adjacent->header.prev_size = final_size;
+
+    insert_block_into_bin(new_block);
+}
 
 int heap_grow() {
     Heap_Chunk *new_chunk = (Heap_Chunk*)backend_alloc(HEAP_CHUNK_SIZE, OWNER_HEAP);
@@ -228,7 +261,6 @@ int heap_grow() {
     // A flag PREV_INUSE deve ser ligada, pois não há memória "antes" do chunk
     SET_PREV_INUSE(new_block->header);
 
-    insert_footer(new_block);
     insert_block_into_bin(new_block);
 
     g_allocator->total_bytes_allocated += HEAP_CHUNK_SIZE;
@@ -242,10 +274,8 @@ int heap_grow() {
 ======================================================
 */
 
-static void insert_footer(Heap_Free_Block *block) {
-    size_t real_size = GET_SIZE(block->header);
-    size_t *footer = (size_t*)((char*)block + real_size - sizeof(size_t));
-    *footer = real_size; 
+static inline Heap_Free_Block *get_previous_adjacent_block(Heap_Free_Block *block) {
+
 }
 
 static inline Heap_Free_Block* get_next_adjacent_block(Heap_Free_Block *block) {
@@ -344,26 +374,46 @@ void debug_dump_block(Heap_Free_Block *block, const char *label) {
     printf("==================================\n");
 }
 
+
+
 /* ======================================================
     MAIN (Testes)
 ======================================================
 */
 
-struct Object {
+
+
+
+
+struct Object_80 {
+    char bytes[64];
+};
+
+struct Object_64 {
     char bytes[48];
 };
+
+struct Object_48 {
+    char bytes[32];
+};
+
+struct Object_32 {
+    char bytes[16];
+};
+
 
 int main() {
     backend_init(Megabytes(1));
     heap_init();
 
-    struct Object *pointers[10000];
-    char *default_string = "ALLOCATED";
-    for (int i = 0; i < 10000; i++) {
-        pointers[i] = heap_alloc(sizeof(struct Object));
+    struct Object_80 *obj_01 = heap_alloc(sizeof(struct Object_80));
 
-        memcpy(pointers[i]->bytes, default_string, 10);
-    }
+    struct Object_64 *obj_02 = heap_alloc(sizeof(struct Object_64));
 
-    return 0;
+    heap_free(obj_01);
+
+    struct Object_80 *obj_03 = heap_alloc(sizeof(struct Object_32));
+    struct Object_80 *obj_04 = heap_alloc(sizeof(struct Object_32));
+
+    // print_addr(obj_03, "obj_03 addr:");
 }
