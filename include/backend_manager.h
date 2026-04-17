@@ -33,10 +33,14 @@ typedef struct Page_Descriptor {
 } Page_Descriptor;
 
 void backend_init(size_t total_memory_size);
-void *backend_alloc(size_t size, Page_Owner owner);
+void* backend_alloc(size_t size, Page_Owner owner);
 void backend_free(void *ptr);
+void* backend_reserve_mmap(size_t total_memory_capacity, size_t initial_alloc_size, Page_Owner owner);
+bool backend_commit_mmap(void *ptr, size_t commit_size);
+void* backend_alloc_mmap(size_t size, Page_Owner owner);
+void backend_free_maped_allocation(void *ptr);
 
-Page_Descriptor *get_descriptor(void *ptr);
-void *get_address(Page_Descriptor *node);
+Page_Descriptor* get_descriptor(void *ptr);
+void* get_address(Page_Descriptor *node);
 void debug_print_backend_manager_stats();
 u32 get_order(size_t size);

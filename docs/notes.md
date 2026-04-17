@@ -210,6 +210,8 @@ O bloco livre também possui:
       * Se o tamanho do bloco restante for menor que o tamanho mínimo da bin, adicionar bloco na bin correta.<br>
 
 
+
+
 ### <u>Arena Allocator</u>:
 A Arena é um mecanismo que aloca um espaço de memória contínua, e realiza alocações sequencialmente, sem possibilidade de liberar "blocos" memória.<br>
 Para uma Arena ser realocada, deve verificar se ainda há espaço sobrando nas páginas que alocou. Isso porque ao criar uma Arena, o tamanho pedido<br>
@@ -217,3 +219,4 @@ pode não ser múltiplo **PAGE_SIZE**, fazendo com que o gerente backend aloque 
 o gerente irá alocar 16KB (4 páginas) para aquela Arena, portanto, sobrará espaço.<br>
 Então, o usuário chamade arena_realloc(...), a Arena deve checar se há espaço sobrando primeiro, e se a memória a mais pedida é menor que essa sobra.<br>
 Se for, não há necessidade de mover a Arena inteira para outra região da memória.
+

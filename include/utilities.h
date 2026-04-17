@@ -19,23 +19,17 @@ typedef uint64_t u64;
 typedef float f32;
 typedef double f64;
 
-#define print_size(type) printf("Size of " #type ": %zu bytes\n", sizeof(type))
+#include <string.h>
+
 #define Killobytes(n) (n * 1024)
 #define Megabytes(n) (n * 1024 * 1024)
+#define Gigabytes(n) (n * 1024 * 1024 * 1024)
 
-#define List_Insert(list_ptr, new_node) \
-    do { \
-        if ((list_ptr) == NULL) { \
-            (new_node)->next = NULL; \
-            (new_node)->prev = NULL; \
-            (list_ptr) = (new_node); \
-        } else { \
-            (new_node)->next = (list_ptr); \
-            (new_node)->prev = NULL; \
-            (list_ptr)->prev = (new_node); \
-            (list_ptr) = (new_node); \
-        } \
-    } while(0)
+#define MemoryZero(addr, size) memset((addr), 0x0, (size))
+#define MemoryZeroStruct(addr, st) MemoryZero((addr), sizeof(st))
+
+
+#define print_size(type) printf("Size of " #type ": %zu bytes\n", sizeof(type))
 
 static inline void print_addr(void *ptr, char *label) {
     printf("%s %p\n", label, ptr);

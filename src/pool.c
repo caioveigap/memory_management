@@ -1,22 +1,15 @@
-#include <sys/mman.h>
-#include <string.h>
-#include <stdio.h>
-#include <ctype.h>
-#include <stdbool.h>
-#include <assert.h>
-
 #include "../include/pool.h"
 #include "../include/utilities.h"
+#include "../include/backend_manager.h"
+#include <string.h>
+#include <stdio.h>
+// #include <ctype.h>
+#include <stdbool.h>
+// #include <assert.h>
 
+#include <stddef.h>
+#include <unistd.h>
 
-
-/* 
-==============================
-    ESTRUTURAS PRINCIPAIS
-==============================
-*/
-
-typedef struct Allocator Allocator;
 
 typedef struct Pool_Block {
     struct Pool_Block *next;
@@ -36,35 +29,17 @@ typedef struct Pool_Chunk {
     struct Pool *parent_pool;
 } Pool_Chunk;
 
-typedef struct Pool {
-    Pool_Chunk *head_chunk;
-    Pool_Chunk *active_chunk;
-
-    size_t capacity; // Número total de blocos
-    size_t block_size;
-
-    u16 alignment;
-    u16 chunk_order;
-
-    Allocator *parent_allocator;
-} Pool;
-
-typedef struct Allocator {
-    size_t total_memory;
-    struct Pool generic_pools[MAX_GENERIC_POOLS]; 
-    struct Pool custom_pools[MAX_CUSTOM_POOLS];
-} Allocator;
 
 
 // DECLARAÇÕES
+void pool_get_memory(Pool *pool);
 Pool_Chunk *get_chunk(size_t size);
 Pool_Block *slice_pool_blocks(Pool_Chunk *chunk);
-void pool_get_memory(Pool *pool);
 u16 calculate_optimal_chunk_order(size_t block_size);
 static inline int get_pool_index_from_size(size_t size);
-void ensure_allocator_initialized();
+void ensure_pool_allocator_initialized();
 
-static Allocator *global_allocator = NULL;
+static Pool_Allocator *g_pool_allocator = NULL;
 
 /* 
 ==============================
@@ -72,10 +47,10 @@ static Allocator *global_allocator = NULL;
 ==============================
 */
 
-Allocator *allocator_create() {
+Pool_Allocator *pool_allocator_create() {
     void *root_base = backend_alloc(PAGE_SIZE, OWNER_POOL);
     if (!root_base) return NULL;
-    Allocator *allocator = (Allocator*)root_base;
+    Pool_Allocator *allocator = (Pool_Allocator*)root_base;
     allocator->total_memory = 0;
 
     // Init generic pools
@@ -88,7 +63,6 @@ Allocator *allocator_create() {
         current_pool->alignment = pool_alignment;
         current_pool->block_size = pool_block_size;
         current_pool->capacity = 0;
-        current_pool->parent_allocator = allocator;
         current_pool->head_chunk = NULL;
         current_pool->active_chunk = NULL;
         current_pool->chunk_order = calculate_optimal_chunk_order(pool_block_size);
@@ -100,7 +74,6 @@ Allocator *allocator_create() {
         current_pool->alignment = DEFAULT_ALIGNMENT;
         current_pool->block_size = 0;
         current_pool->capacity = 0;
-        current_pool->parent_allocator = allocator;
         current_pool->head_chunk = NULL;
         current_pool->active_chunk = NULL;
     }
@@ -109,7 +82,7 @@ Allocator *allocator_create() {
 }
 
 Pool *pool_create(size_t block_size) {
-    ensure_allocator_initialized();
+    ensure_pool_allocator_initialized();
 
     if (block_size > MAX_POOL_BLOCK_SIZE) {
         fprintf(stderr, "Error [%s]: Requested size can't be larger than 512 bytes.\n", __func__);
@@ -122,15 +95,13 @@ Pool *pool_create(size_t block_size) {
     size_t chunk_order = calculate_optimal_chunk_order(align_block_size);
 
     for (size_t i = 0; i < MAX_CUSTOM_POOLS; i++) {
-        if (global_allocator->custom_pools[i].capacity == 0) {
+        if (g_pool_allocator->custom_pools[i].capacity == 0) {
             // Achou slot livre
-            Pool *pool = &global_allocator->custom_pools[i];
+            Pool *pool = &g_pool_allocator->custom_pools[i];
             
-            pool->parent_allocator = global_allocator; 
             pool->chunk_order = chunk_order;
             pool->alignment = alignment;
             pool->block_size = align_block_size;
-            pool->parent_allocator = global_allocator;
             pool->capacity = 0;
             pool_get_memory(pool);
             return pool;
@@ -199,7 +170,7 @@ void pool_free(void *ptr) {
 }
 
 void *palloc(size_t size) {
-    ensure_allocator_initialized();
+    ensure_pool_allocator_initialized();
 
     if (size == 0) return NULL;
     if (size > MAX_POOL_BLOCK_SIZE) {
@@ -209,7 +180,7 @@ void *palloc(size_t size) {
 
     int index = get_pool_index_from_size(size);
 
-    Pool *target_pool = &global_allocator->generic_pools[index];
+    Pool *target_pool = &g_pool_allocator->generic_pools[index];
 
     return pool_alloc(target_pool);
 }
@@ -313,10 +284,12 @@ void pool_get_memory(Pool *pool) {
 
 u16 calculate_optimal_chunk_order(size_t block_size) {
     size_t header_size = sizeof(Pool_Chunk);
-    size_t target_count = 128; 
+    size_t target_count = TARGET_BLOCK_COUNT; 
     size_t ideal_size = header_size + (block_size * target_count);
     
-    if (ideal_size < 16384) ideal_size = 16384; // Tamanho mínimo da Pool é de 16KB
+    if (ideal_size < MIN_CHUNK_SIZE) ideal_size = MIN_CHUNK_SIZE; // Tamanho mínimo da Pool é de 16KB
+    if (ideal_size > MAX_CHUNK_SIZE) ideal_size = MAX_CHUNK_SIZE;
+
     size_t order = get_order(ideal_size);
 
     if (order > MAX_BIN_ORDER) {
@@ -333,18 +306,16 @@ static inline int get_pool_index_from_size(size_t size) {
 }
 
 int get_pool_index(Pool *p) {
-    if (p == NULL || p->parent_allocator == NULL) return -1;
+    if (p == NULL || g_pool_allocator == NULL) return -1;
 
-    Allocator *alloc = p->parent_allocator;
-
-    Pool *start = alloc->custom_pools;            
+    Pool *start = g_pool_allocator->custom_pools;            
     Pool *end   = start + MAX_CUSTOM_POOLS;      
 
     if (p >= start && p < end) {
         return (int)(p - start);
     }
 
-    Pool *gen_start = alloc->generic_pools;
+    Pool *gen_start = g_pool_allocator->generic_pools;
     Pool *gen_end   = gen_start + MAX_GENERIC_POOLS;
 
     if (p >= gen_start && p < gen_end) {
@@ -354,8 +325,8 @@ int get_pool_index(Pool *p) {
     return -1; 
 }
 
-void ensure_allocator_initialized() {
-    if (global_allocator == NULL) {
-        global_allocator = allocator_create();
+void ensure_pool_allocator_initialized() {
+    if (g_pool_allocator == NULL) {
+        g_pool_allocator = pool_allocator_create();
     }
 }
