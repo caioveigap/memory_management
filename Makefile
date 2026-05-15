@@ -1,79 +1,59 @@
-CC = gcc
-# -Iinclude: Garante que o compilador ache seus headers em allocator_manager/include/
-CFLAGS_COMMON = -Wall -Wextra -Iinclude
+CC ?= gcc
 
-# --- Configurações de Modo (Release vs Debug) ---
-# Release: Otimização máxima (-O3), remove asserts (-DNDEBUG)
-CFLAGS_RELEASE = $(CFLAGS_COMMON) -O3 -DNDEBUG
-# Debug: Símbolos de debug (-g), sem otimização (-O0), ativa macros de debug (-DDEBUG)
-CFLAGS_DEBUG = $(CFLAGS_COMMON) -g -O0 -DDEBUG
+SRC_DIR := src
+OBJ_DIR := obj
+BIN_DIR := bin
+TEST_DIR := test
 
-# Lógica de decisão: Se rodar 'make DEBUG=1' ou 'make debug', usa flags de debug
+CORE_SRCS := \
+	$(SRC_DIR)/vm.c \
+	$(SRC_DIR)/registry.c \
+	$(SRC_DIR)/arena.c \
+	$(SRC_DIR)/pool.c \
+	$(SRC_DIR)/heap.c \
+	$(SRC_DIR)/memory.c
+
+CORE_OBJS := $(patsubst $(SRC_DIR)/%.c,$(OBJ_DIR)/%.o,$(CORE_SRCS))
+
+INTEGRATION_TEST := $(BIN_DIR)/integration_allocator_test
+
+CFLAGS_COMMON := -Wall -Wextra -Wpedantic -std=c11 -Iinclude
+CFLAGS_DEBUG := $(CFLAGS_COMMON) -g -O0 -DDEBUG
+CFLAGS_RELEASE := $(CFLAGS_COMMON) -O2 -DNDEBUG
+SANITIZER_FLAGS := -fsanitize=address,undefined -fno-omit-frame-pointer
+
 ifdef DEBUG
-    CFLAGS = $(CFLAGS_DEBUG)
+	CFLAGS := $(CFLAGS_DEBUG)
 else
-    CFLAGS = $(CFLAGS_RELEASE)
+	CFLAGS := $(CFLAGS_RELEASE)
 endif
 
-# --- Diretórios ---
-SRC_DIR = src
-OBJ_DIR = obj
-BIN_DIR = bin
-TEST_DIR = test
+ifdef SANITIZE
+	CFLAGS += $(SANITIZER_FLAGS)
+	LDFLAGS += $(SANITIZER_FLAGS)
+endif
 
-# --- 1. Compilação da Biblioteca (Core) ---
-# Encontra automaticamente todos os .c dentro de src/ (backend_manager.c, pool.c, heap.c)
-LIB_SRCS = $(wildcard $(SRC_DIR)/*.c)
-# Cria a lista de objetos esperados: src/arquivo.c -> obj/arquivo.o
-LIB_OBJS = $(patsubst $(SRC_DIR)/%.c, $(OBJ_DIR)/%.o, $(LIB_SRCS))
+all: $(INTEGRATION_TEST)
 
-# --- 2. Compilação dos Testes (Executáveis) ---
-# Encontra automaticamente todos os .c dentro de test/ (test_01.c, test_benchmark.c, etc)
-TEST_SRCS = $(wildcard $(TEST_DIR)/*.c)
-# Define o nome dos executáveis finais: test/exemplo.c -> bin/exemplo (sem extensão .out)
-TEST_BINS = $(patsubst $(TEST_DIR)/%.c, $(BIN_DIR)/%, $(TEST_SRCS))
+$(OBJ_DIR) $(BIN_DIR):
+	mkdir -p $@
 
-# --- Regras Principais ---
-
-# O alvo 'all' agora constrói a lib E todos os testes encontrados
-all: directories $(LIB_OBJS) $(TEST_BINS)
-
-directories:
-	@mkdir -p $(OBJ_DIR)
-	@mkdir -p $(BIN_DIR)
-
-# Regra Mágica para Executáveis de Teste
-# Lê-se: "Para criar um arquivo em bin/, pegue o correspondente em test/%.c 
-# E misture com todos os objetos da biblioteca (LIB_OBJS)"
-$(BIN_DIR)/%: $(TEST_DIR)/%.c $(LIB_OBJS)
-	@echo "Compilando teste: $@"
-	$(CC) $(CFLAGS) $< $(LIB_OBJS) -o $@
-
-# Regra para compilar os objetos da biblioteca (.c -> .o)
-$(OBJ_DIR)/%.o: $(SRC_DIR)/%.c
+$(OBJ_DIR)/%.o: $(SRC_DIR)/%.c | $(OBJ_DIR)
 	$(CC) $(CFLAGS) -c $< -o $@
 
-# --- Comandos Utilitários ---
+$(INTEGRATION_TEST): $(TEST_DIR)/integration_allocator_test.c $(CORE_OBJS) | $(BIN_DIR)
+	$(CC) $(CFLAGS) $< $(CORE_OBJS) $(LDFLAGS) -o $@
 
-# Atalho para compilar em modo debug (limpa tudo antes para garantir recompilação)
+test: $(INTEGRATION_TEST)
+	ASAN_OPTIONS=detect_leaks=0 ./$(INTEGRATION_TEST)
+
 debug: clean
-	@echo "=== BUILD EM MODO DEBUG ==="
-	$(MAKE) all DEBUG=1
+	$(MAKE) test DEBUG=1
 
-# Limpa a sujeira
+sanitize: clean
+	ASAN_OPTIONS=detect_leaks=0 $(MAKE) test DEBUG=1 SANITIZE=1
+
 clean:
 	rm -rf $(OBJ_DIR) $(BIN_DIR)
 
-# Ajuda para rodar testes específicos
-# Uso: make run t=test_01
-run:
-ifdef t
-	./$(BIN_DIR)/$(t)
-else
-	@echo "Erro: Especifique o teste com t=..."
-	@echo "Exemplo: make run t=test_01"
-	@echo "Executáveis disponíveis:"
-	@ls $(BIN_DIR) 2>/dev/null || echo "(Nenhum compilado ainda)"
-endif
-
-.PHONY: all directories clean debug run
+.PHONY: all test debug sanitize clean

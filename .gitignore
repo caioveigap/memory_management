@@ -4,6 +4,9 @@
 *.out
 *.app
 test*
+!test/
+test/*
+!test/integration_allocator_test.c
 
 # Pastas de build (se tiver)
 build/

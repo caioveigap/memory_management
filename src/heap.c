@@ -1,371 +1,316 @@
-#include "../include/backend_manager.h"
 #include "../include/heap.h"
+#include "../include/registry.h"
+
 #include <stdio.h>
-#include <string.h>
-
-/* ======================================================
-    CONSTANTES E MACROS
-======================================================
-*/
-
-#define MIN_HEAP_BLOCK_SIZE 32
-#define HEAP_CHUNK_SIZE (size_t)Killobytes(256)
-#define HEAP_ALLOCATION_SIZE_LIMIT (size_t)Killobytes(128)
-#define TOTAL_BINS 39
-#define MAX_SMALL_BIN_SIZE 512
-#define SMALL_BIN_COUNT 31
-#define SMALL_BIN_STEP 16
-
-#define BINMAP_LSHIFT(binmap, n) ((binmap) >> (n))
-#define BIN_AT(binmap, index) (((binmap) >> (index)) & 0x1) 
-#define SET_BIN(binmap, index) ((binmap) |= (1ULL << (index)))
-#define CLEAR_BIN(binmap, index) ((binmap) &= ~(1ULL << (index)))
-
-#define SIZE_MASK (~0xFULL) // Zera os 5 últimos bits
-#define GET_SIZE(header) (size_t)((header).size & SIZE_MASK)
-#define GET_FLAGS(header) (size_t)((header).size & ~(SIZE_MASK))
-#define SET_FLAGS(header, flags) ((header).size |= (flags))
-#define CLEAR_FLAGS(header) ((header).size &= SIZE_MASK)
-
-// FLAGS DE CONTROLE
-#define FLAG_PREV_INUSE 0x01
-#define FLAG_IS_MMAPED 0x02
-#define FLAG_IS_ALLOCATED 0x04
-
-#define SET_PREV_INUSE(header) ((header).size |= FLAG_PREV_INUSE)
-#define CLEAR_PREV_INUSE(header) ((header).size &= ~(FLAG_PREV_INUSE))
-#define HAS_PREV_INUSE(header) ((header).size & FLAG_PREV_INUSE)
-#define IS_ALLOCATED(header) ((header).size & FLAG_IS_ALLOCATED)
-#define SET_ALLOCATED(header)  ((header).size |= FLAG_IS_ALLOCATED)
-#define CLEAR_ALLOCATED(header)((header).size &= ~(FLAG_IS_ALLOCATED))
-
-/* ======================================================
-    ESTRUTURAS PRINCIPAIS
-======================================================
-*/
+#include <stdlib.h>
 
 typedef struct Heap_Block_Header {
-    size_t prev_size;    
     size_t size;
+    size_t prev_size;
 } Heap_Block_Header;
 
-typedef struct Heap_Free_Block {
+struct Heap_Free_Block {
     Heap_Block_Header header;
-    struct Heap_Free_Block *next;
-    struct Heap_Free_Block *prev;
-} Heap_Free_Block;
+    Heap_Free_Block *next;
+    Heap_Free_Block *prev;
+};
 
-typedef struct Heap_Chunk {
-    struct Heap_Chunk *next;
-    struct Heap_Chunk *prev;
-    size_t capacity;
-} Heap_Chunk;
+#define HEAP_FLAG_ALLOCATED ((size_t)0x1)
+#define HEAP_SIZE_MASK (~((size_t)DEFAULT_ALIGNMENT - 1))
 
-
-/* ======================================================
-    DECLARAÇÕES
-======================================================
-*/
-static int get_bin_index(size_t size);
-static int find_next_populated_bin(int ideal_index);
-static void remove_block_from_bin(int bin_index, Heap_Free_Block *block);
-static void insert_block_into_bin(Heap_Free_Block *block);
-static inline Heap_Free_Block* get_next_adjacent_block(Heap_Free_Block *block);
-static void insert_chunk(Heap_Chunk *new_chunk);
-void debug_dump_block(Heap_Free_Block *block, const char *label);
-void heap_allocator_init();
-int heap_grow();
-
-// ESTADO GLOBAL
-// static Heap_Allocator *g_heap_allocator = NULL;
-
-/* ======================================================
-    FUNÇÕES PRINCIPAIS (API)
-======================================================
-*/
-
-void heap_allocator_init() {
-    Heap_Chunk *first_chunk = (Heap_Chunk*)backend_alloc(HEAP_CHUNK_SIZE, OWNER_HEAP);
-    // void *root_mem = backend_alloc(PAGE_SIZE, OWNER_HEAP);
-
-    if (first_chunk == NULL) {
-        fprintf(stderr, "Error: Could not initialize heap allocator");
-        return;        
-    }
-
-    first_chunk->capacity = HEAP_CHUNK_SIZE;
-    first_chunk->prev = NULL;
-    first_chunk->next = NULL;
-
-    void *data_start = (char*)first_chunk + sizeof(Heap_Chunk);
-
-    g_heap_allocator = (Heap_Allocator*)data_start;
-
-    g_heap_allocator->chunks = first_chunk;
-    g_heap_allocator->total_bytes_allocated = HEAP_CHUNK_SIZE;
-    g_heap_allocator->bin_bitmap = 0;
-    for (int i = 0; i < TOTAL_BINS; i++) {
-        g_heap_allocator->bins[i] = NULL;
-    }
-
-    Heap_Free_Block *first_block = (Heap_Free_Block*)((char*)data_start + sizeof(Heap_Allocator));
-    size_t free_size = first_chunk->capacity - sizeof(Heap_Chunk) - sizeof(Heap_Allocator) - sizeof(Heap_Block_Header);
-
-    first_block->header.prev_size = 0;
-    first_block->header.size = free_size;
-    SET_PREV_INUSE(first_block->header);
-
-    Heap_Block_Header *epilogue = (Heap_Block_Header*)((char*)first_block + free_size);
-    epilogue->size = 0; // Tamanho 0 serve como barreira visual e técnica
-    SET_ALLOCATED(*epilogue);
-
-    insert_block_into_bin(first_block);
+static size_t heap_min_block_size(void) {
+    return align_size(sizeof(Heap_Free_Block), DEFAULT_ALIGNMENT);
 }
 
-Heap_Allocator* heap_allocator_create(void) {
-    
+static size_t heap_block_size(Heap_Free_Block *block) {
+    return block->header.size & HEAP_SIZE_MASK;
 }
 
-void* heap_alloc(size_t size) {
-    if (g_heap_allocator == NULL) {
-        heap_allocator_init();
-    }
+static bool heap_block_is_allocated(Heap_Free_Block *block) {
+    return (block->header.size & HEAP_FLAG_ALLOCATED) != 0;
+}
 
-    if (size == 0 || size > HEAP_ALLOCATION_SIZE_LIMIT) return NULL;
+static void heap_set_block_size(Heap_Free_Block *block, size_t size, bool allocated) {
+    block->header.size = size | (allocated ? HEAP_FLAG_ALLOCATED : 0);
+}
 
-    size_t request_size = align_size((size + sizeof(Heap_Block_Header)), DEFAULT_ALIGNMENT);
-    if (request_size < MIN_HEAP_BLOCK_SIZE) request_size = MIN_HEAP_BLOCK_SIZE;
+static Heap_Free_Block *heap_next_block(Heap *heap, Heap_Free_Block *block) {
+    uintptr_t base = (uintptr_t)heap->arena.memory;
+    uintptr_t addr = (uintptr_t)block;
+    size_t offset = (size_t)(addr - base);
+    size_t next_offset = offset + heap_block_size(block);
 
-    int ideal_bin = get_bin_index(request_size);
-    int target_bin = ideal_bin;
-    Heap_Free_Block *victim = NULL;
+    if (next_offset >= heap->used_end) return NULL;
+    return (Heap_Free_Block*)(base + next_offset);
+}
 
-    while (target_bin < TOTAL_BINS) {
-        target_bin = find_next_populated_bin(target_bin);
+static Heap_Free_Block *heap_prev_block(Heap_Free_Block *block) {
+    if (block->header.prev_size == 0) return NULL;
+    return (Heap_Free_Block*)((u8*)block - block->header.prev_size);
+}
 
-        if (target_bin == -1) break;
-
-        victim = g_heap_allocator->bins[target_bin];
-
-        if (target_bin >= SMALL_BIN_COUNT && target_bin == ideal_bin) {
-            while (victim != NULL && (GET_SIZE(victim->header) < request_size)) {
-                victim = victim->next;
-            }
-
-            if (victim != NULL) break;
-            target_bin++;
-            continue;
-        }
-        break;
-    }
-
-    if (victim == NULL) {
-        // Tenta crescer o heap. Se falhar (Sistema Operacional sem memória), desiste.
-        if (heap_grow() == 0) {
-            return NULL; 
-        }
-        
-        // Se cresceu com sucesso, chama a si mesma de novo!
-        // Agora as Bins estão cheias e o loop while lá em cima vai achar o bloco.
-        return heap_alloc(size); 
-    }
-
-    remove_block_from_bin(target_bin, victim);
-
-    size_t victim_size = GET_SIZE(victim->header);
-    size_t remainder_size = victim_size - request_size;
-
-    // Split do bloco de memória
-    if (remainder_size >= MIN_HEAP_BLOCK_SIZE) {
-        size_t flags = GET_FLAGS(victim->header);
-        victim->header.size = request_size | flags;
-
-        Heap_Free_Block *remainder = (Heap_Free_Block*)((char*)victim + request_size);
-        remainder->header.size = remainder_size;
-        SET_PREV_INUSE(remainder->header);
-        
-        Heap_Free_Block *next_adj = get_next_adjacent_block(remainder);
-        next_adj->header.size = remainder_size;
-        insert_block_into_bin(remainder);
+static void heap_remove_free_block(Heap *heap, Heap_Free_Block *block) {
+    if (block->prev != NULL) {
+        block->prev->next = block->next;
     } else {
-        request_size = victim_size;
-        Heap_Free_Block *next_adjacent = get_next_adjacent_block(victim);
-        SET_PREV_INUSE(next_adjacent->header);
+        heap->free_list = block->next;
     }
 
-    SET_ALLOCATED(victim->header);
-    return (void*)((char*)victim + sizeof(Heap_Block_Header));
-}
-
-// TODO: heap_free()
-
-void heap_free(void *ptr) {
-    if (ptr == NULL) return;
-
-    Heap_Free_Block *freed_block = (Heap_Free_Block*)((char*)ptr - sizeof(Heap_Block_Header));
-    Heap_Free_Block *new_block = freed_block;
-
-    size_t freed_size = GET_SIZE(freed_block->header);
-    size_t final_size = freed_size;
-
-    if (HAS_PREV_INUSE(freed_block->header) == 0) {
-        size_t prev_size = freed_block->header.prev_size;
-        Heap_Free_Block *prev_block = (Heap_Free_Block*)((char*)freed_block - prev_size);
-
-        final_size += prev_size;
-        new_block = prev_block;
+    if (block->next != NULL) {
+        block->next->prev = block->prev;
     }
 
-    Heap_Free_Block *next_block = get_next_adjacent_block(freed_block);
-
-    if ((GET_FLAGS(next_block->header) & FLAG_IS_ALLOCATED) == 0) {
-        size_t next_size = GET_SIZE(next_block->header);
-
-        remove_block_from_bin(get_bin_index(next_size), next_block);
-
-        final_size += next_size;
-    }
-
-    size_t old_flags = GET_FLAGS(new_block->header);
-    new_block->header.size = final_size | (old_flags & ~(FLAG_IS_ALLOCATED));
-
-    Heap_Free_Block *new_next_adjacent = get_next_adjacent_block(new_block);
-
-    CLEAR_PREV_INUSE(new_next_adjacent->header);
-    new_next_adjacent->header.prev_size = final_size;
-
-    insert_block_into_bin(new_block);
+    block->next = NULL;
+    block->prev = NULL;
 }
 
-int heap_grow() {
-    Heap_Chunk *new_chunk = (Heap_Chunk*)backend_alloc(HEAP_CHUNK_SIZE, OWNER_HEAP);
-
-    if (new_chunk == NULL) {
-        fprintf(stderr, "Error: Could not allocate new chunk\n");
-        return 0; // Falhou
-    }
-
-    new_chunk->capacity = HEAP_CHUNK_SIZE;
-    void *data_start = (char*)new_chunk + sizeof(Heap_Chunk);
-
-    insert_chunk(new_chunk);
-
-    Heap_Free_Block *new_block = (Heap_Free_Block*)data_start;
-    size_t free_size = new_chunk->capacity - sizeof(Heap_Chunk) - sizeof(Heap_Block_Header);
-
-    new_block->header.prev_size = 0;
-    new_block->header.size = free_size;
-    SET_PREV_INUSE(new_block->header);  // A flag PREV_INUSE deve ser ligada, pois não há memória "antes" do chunk
-    
-    Heap_Block_Header *epilogue = (Heap_Block_Header*)((char*)new_block + free_size);
-    epilogue->size = 0;
-    SET_ALLOCATED(*epilogue);
-
-    insert_block_into_bin(new_block);
-    g_heap_allocator->total_bytes_allocated += HEAP_CHUNK_SIZE;
-    
-    return 1; // Sucesso!
-}
-
-
-/* ======================================================
-    FUNÇÕES AUXILIARES (Uso Interno)
-======================================================
-*/
-
-
-static inline Heap_Free_Block* get_next_adjacent_block(Heap_Free_Block *block) {
-    return (Heap_Free_Block*)((char*)block + GET_SIZE(block->header));
-}
-
-static void remove_block_from_bin(int bin_index, Heap_Free_Block *block) {
-    if (block->prev) block->prev->next = block->next;
-    else g_heap_allocator->bins[bin_index] = block->next;
-
-    if (block->next) block->next->prev = block->prev;
-
-    // Acessa o bitmap global diretamente
-    if (g_heap_allocator->bins[bin_index] == NULL) {
-        CLEAR_BIN(g_heap_allocator->bin_bitmap, bin_index);
-    }
-}
-
-static void insert_block_into_bin(Heap_Free_Block *block) {
-    size_t size = GET_SIZE(block->header);
-    int bin_index = get_bin_index(size);
-
-    block->next = g_heap_allocator->bins[bin_index];
+static void heap_insert_free_block(Heap *heap, Heap_Free_Block *block) {
+    block->next = heap->free_list;
     block->prev = NULL;
 
-    if (g_heap_allocator->bins[bin_index]) {
-        g_heap_allocator->bins[bin_index]->prev = block;
+    if (heap->free_list != NULL) {
+        heap->free_list->prev = block;
     }
-    
-    g_heap_allocator->bins[bin_index] = block;
-    
-    // Acessa o bitmap global diretamente
-    SET_BIN(g_heap_allocator->bin_bitmap, bin_index);
+
+    heap->free_list = block;
 }
 
-static int get_bin_index(size_t size) {
-    if (size <= MAX_SMALL_BIN_SIZE) {
-        return (size / SMALL_BIN_STEP) - 2;
-    }
-    int index = SMALL_BIN_COUNT + fast_log2(size) - 9;
-    if (index >= TOTAL_BINS) return TOTAL_BINS - 1;
-    return index;
-}
-
-static int find_next_populated_bin(int ideal_index) {
-    u64 binmap_search = g_heap_allocator->bin_bitmap;
-    int i = ideal_index;
-    for (; i < TOTAL_BINS; i++) {
-        if (BIN_AT(binmap_search, i)) return i;
-    }
-    return -1;
-}
-
-static void insert_chunk(Heap_Chunk *new_chunk) {
-    if (g_heap_allocator->chunks == NULL) {
-        new_chunk->prev = NULL;
-        new_chunk->next = NULL;
-        g_heap_allocator->chunks = new_chunk;
-    } else {
-        new_chunk->next = g_heap_allocator->chunks;
-        new_chunk->prev = NULL;
-        g_heap_allocator->chunks->prev = new_chunk;
-        g_heap_allocator->chunks = new_chunk;
-    }
-}
-
-void debug_dump_block(Heap_Free_Block *block, const char *label) {
-    if (!block) return;
-
-    size_t raw_size = block->header.size;
-    size_t real_size = GET_SIZE(block->header);
-    int is_alloc = (raw_size & FLAG_IS_ALLOCATED) != 0;
-    int prev_inuse = (raw_size & FLAG_PREV_INUSE) != 0;
-
-    printf("\n=== DUMP DO BLOCO: %s ===\n", label);
-    printf("Endereco Base:   %p\n", (void*)block);
-    printf("Tamanho Real:    %zu bytes\n", real_size);
-    printf("Flags:           [ %s | %s ]\n", 
-           is_alloc ? "ALLOCATED" : "FREE", 
-           prev_inuse ? "PREV_INUSE" : "PREV_FREE");
-
-    // Imprime o HEADER cru (Hexadecimal)
-    printf("Header Memoria:  [prev_size: 0x%zx] [size: 0x%zx]\n", 
-           block->header.prev_size, block->header.size);
-
-    // Se estiver livre, o Footer DEVE existir e ser igual ao real_size
-    if (!is_alloc) {
-        size_t *footer = (size_t*)((char*)block + real_size - sizeof(size_t));
-        printf("Footer Endereco: %p\n", (void*)footer);
-        printf("Footer Valor:    %zu (0x%zx)\n", *footer, *footer);
-        
-        if (*footer != real_size) {
-            printf("!!! ALERTA: CORRUPCAO DE FOOTER !!!\n");
+static Heap_Free_Block *heap_find_free_block(Heap *heap, size_t request_size) {
+    for (Heap_Free_Block *block = heap->free_list; block != NULL; block = block->next) {
+        if (heap_block_size(block) >= request_size) {
+            return block;
         }
     }
-    printf("==================================\n");
+    return NULL;
+}
+
+static Heap_Free_Block *heap_last_block(Heap *heap) {
+    if (heap->used_end == 0) return NULL;
+
+    Heap_Free_Block *block = (Heap_Free_Block*)heap->arena.memory;
+    Heap_Free_Block *last = block;
+
+    while (block != NULL) {
+        last = block;
+        block = heap_next_block(heap, block);
+    }
+
+    return last;
+}
+
+static void heap_update_next_prev_size(Heap *heap, Heap_Free_Block *block) {
+    Heap_Free_Block *next = heap_next_block(heap, block);
+    if (next != NULL) {
+        next->header.prev_size = heap_block_size(block);
+    }
+}
+
+static bool heap_grow(Heap *heap, size_t required_size) {
+    size_t grow_size = vm_align_to_page(required_size);
+    if (grow_size < HEAP_GROW_SIZE) grow_size = HEAP_GROW_SIZE;
+
+    if (heap->used_end >= heap->arena.capacity) return false;
+
+    size_t available = heap->arena.capacity - heap->used_end;
+    if (grow_size > available) grow_size = available;
+    if (grow_size < required_size) return false;
+
+    Heap_Free_Block *previous_last = heap_last_block(heap);
+    size_t old_end = heap->used_end;
+
+    if (!arena_commit_to(&heap->arena, old_end + grow_size)) {
+        return false;
+    }
+
+    heap->used_end += grow_size;
+
+    Heap_Free_Block *new_block = (Heap_Free_Block*)((u8*)heap->arena.memory + old_end);
+    new_block->header.prev_size = previous_last ? heap_block_size(previous_last) : 0;
+    heap_set_block_size(new_block, grow_size, false);
+    new_block->next = NULL;
+    new_block->prev = NULL;
+
+    if (previous_last != NULL && !heap_block_is_allocated(previous_last)) {
+        heap_remove_free_block(heap, previous_last);
+        heap_set_block_size(previous_last, heap_block_size(previous_last) + grow_size, false);
+        heap_update_next_prev_size(heap, previous_last);
+        heap_insert_free_block(heap, previous_last);
+    } else {
+        heap_insert_free_block(heap, new_block);
+    }
+
+    return true;
+}
+
+bool heap_init(Heap *heap, size_t reserve_size) {
+    if (heap == NULL) return false;
+
+    MemoryZeroStruct(heap, Heap);
+    if (reserve_size == 0) reserve_size = HEAP_DEFAULT_RESERVE_SIZE;
+
+    if (!arena_init(&heap->arena, reserve_size, 0)) {
+        return false;
+    }
+
+    heap->initialized = true;
+
+    if (!registry_register(registry_global(), heap->arena.memory, heap->arena.capacity, REGISTRY_OWNER_HEAP, heap)) {
+        arena_release(&heap->arena);
+        MemoryZeroStruct(heap, Heap);
+        return false;
+    }
+
+    heap->registered = true;
+
+    if (!heap_grow(heap, HEAP_INITIAL_COMMIT_SIZE)) {
+        heap_release(heap);
+        return false;
+    }
+
+    return true;
+}
+
+Heap *heap_create(size_t reserve_size) {
+    Heap *heap = calloc(1, sizeof(Heap));
+    if (heap == NULL) return NULL;
+
+    if (!heap_init(heap, reserve_size)) {
+        free(heap);
+        return NULL;
+    }
+
+    heap->owns_self = true;
+    return heap;
+}
+
+void heap_release(Heap *heap) {
+    if (heap == NULL || !heap->initialized) return;
+
+    if (heap->registered) {
+        registry_unregister(registry_global(), heap->arena.memory, heap);
+        heap->registered = false;
+    }
+
+    arena_release(&heap->arena);
+    MemoryZeroStruct(heap, Heap);
+}
+
+void heap_destroy(Heap *heap) {
+    if (heap == NULL) return;
+
+    bool owns_self = heap->owns_self;
+    heap_release(heap);
+
+    if (owns_self) {
+        free(heap);
+    }
+}
+
+void* heap_alloc(Heap *heap, size_t size) {
+    if (heap == NULL || !heap->initialized || size == 0) return NULL;
+    if (size > SIZE_MAX - sizeof(Heap_Block_Header)) return NULL;
+
+    size_t request_size = align_size(size + sizeof(Heap_Block_Header), DEFAULT_ALIGNMENT);
+    if (request_size < heap_min_block_size()) {
+        request_size = heap_min_block_size();
+    }
+
+    Heap_Free_Block *block = heap_find_free_block(heap, request_size);
+    while (block == NULL) {
+        if (!heap_grow(heap, request_size)) {
+            return NULL;
+        }
+        block = heap_find_free_block(heap, request_size);
+    }
+
+    heap_remove_free_block(heap, block);
+
+    size_t block_size = heap_block_size(block);
+    size_t remainder_size = block_size - request_size;
+
+    if (remainder_size >= heap_min_block_size()) {
+        heap_set_block_size(block, request_size, true);
+
+        Heap_Free_Block *remainder = (Heap_Free_Block*)((u8*)block + request_size);
+        remainder->header.prev_size = request_size;
+        heap_set_block_size(remainder, remainder_size, false);
+        remainder->next = NULL;
+        remainder->prev = NULL;
+
+        heap_update_next_prev_size(heap, remainder);
+        heap_insert_free_block(heap, remainder);
+    } else {
+        heap_set_block_size(block, block_size, true);
+        heap_update_next_prev_size(heap, block);
+    }
+
+    return (u8*)block + sizeof(Heap_Block_Header);
+}
+
+bool heap_owns(Heap *heap, void *ptr) {
+    if (heap == NULL || ptr == NULL || !heap->initialized) return false;
+
+    uintptr_t base = (uintptr_t)heap->arena.memory;
+    uintptr_t end = base + heap->used_end;
+    uintptr_t addr = (uintptr_t)ptr;
+
+    if (addr < base + sizeof(Heap_Block_Header) || addr >= end) return false;
+
+    uintptr_t header_addr = addr - sizeof(Heap_Block_Header);
+    if ((header_addr - base) % DEFAULT_ALIGNMENT != 0) return false;
+
+    Heap_Free_Block *block = (Heap_Free_Block*)header_addr;
+    size_t block_size = heap_block_size(block);
+
+    if (block_size < heap_min_block_size()) return false;
+    if (header_addr + block_size > end) return false;
+
+    return true;
+}
+
+void heap_free_to(Heap *heap, void *ptr) {
+    if (ptr == NULL) return;
+
+    if (!heap_owns(heap, ptr)) {
+        fprintf(stderr, "heap_free: pointer does not belong to heap\n");
+        assert(false && "heap_free received a pointer outside its heap");
+        return;
+    }
+
+    Heap_Free_Block *block = (Heap_Free_Block*)((u8*)ptr - sizeof(Heap_Block_Header));
+    if (!heap_block_is_allocated(block)) {
+        fprintf(stderr, "heap_free: double free or corrupted block\n");
+        assert(false && "heap_free received a free block");
+        return;
+    }
+
+    size_t final_size = heap_block_size(block);
+
+    Heap_Free_Block *next = heap_next_block(heap, block);
+    if (next != NULL && !heap_block_is_allocated(next)) {
+        heap_remove_free_block(heap, next);
+        final_size += heap_block_size(next);
+    }
+
+    Heap_Free_Block *prev = heap_prev_block(block);
+    if (prev != NULL && !heap_block_is_allocated(prev)) {
+        heap_remove_free_block(heap, prev);
+        final_size += heap_block_size(prev);
+        block = prev;
+    }
+
+    heap_set_block_size(block, final_size, false);
+    heap_update_next_prev_size(heap, block);
+    heap_insert_free_block(heap, block);
+}
+
+void heap_free(void *ptr) {
+    Registry_Entry *entry = registry_find(registry_global(), ptr);
+    if (entry == NULL || entry->kind != REGISTRY_OWNER_HEAP) {
+        fprintf(stderr, "heap_free: pointer is not registered as a heap allocation\n");
+        assert(false && "heap_free requires a heap-owned pointer");
+        return;
+    }
+
+    heap_free_to((Heap*)entry->owner, ptr);
 }

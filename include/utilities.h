@@ -2,14 +2,9 @@
 
 #include <stddef.h>
 #include <stdint.h>
-#include <stdio.h>
-#include <stdbool.h> // Faltava incluir stdbool.h para o tipo 'bool'
+#include <stdbool.h>
 #include <assert.h>
-
-/* ==============================
-FUNÇÕES UTILITÁRIAS + DEBUG
-==============================
-*/
+#include <string.h>
 
 typedef uint8_t u8;
 typedef uint16_t u16;
@@ -19,36 +14,34 @@ typedef uint64_t u64;
 typedef float f32;
 typedef double f64;
 
-#include <string.h>
+#define Killobytes(n) ((size_t)(n) * 1024ULL)
+#define Megabytes(n) (Killobytes(n) * 1024ULL)
+#define Gigabytes(n) (Megabytes(n) * 1024ULL)
 
-#define Killobytes(n) (n * 1024)
-#define Megabytes(n) (n * 1024 * 1024)
-#define Gigabytes(n) (n * 1024 * 1024 * 1024)
+#define DEFAULT_ALIGNMENT (2 * sizeof(void*))
 
 #define MemoryZero(addr, size) memset((addr), 0x0, (size))
 #define MemoryZeroStruct(addr, st) MemoryZero((addr), sizeof(st))
 
-
-#define print_size(type) printf("Size of " #type ": %zu bytes\n", sizeof(type))
-
-static inline void print_addr(void *ptr, char *label) {
-    printf("%s %p\n", label, ptr);
-}
-
 static inline bool is_power_of_two(size_t x) {
-    return (x & (x-1)) == 0;
+    return x != 0 && (x & (x - 1)) == 0;
 }
 
 static inline size_t align_size(size_t size, size_t alignment) {
     assert((alignment != 0) && ((alignment & (alignment - 1)) == 0) && "alignment must be power of 2");
-    return ((size + (alignment - 1)) & ~(alignment-1));
+    return (size + (alignment - 1)) & ~(alignment - 1);
 }
 
 static inline void *align_ptr(void *ptr, size_t alignment) {
+    assert((alignment != 0) && ((alignment & (alignment - 1)) == 0) && "alignment must be power of 2");
     uintptr_t addr = (uintptr_t)ptr;
-    size_t remainder = addr % alignment;
-    if (remainder == 0) return ptr;
-    return (void*)(addr + (alignment - remainder));
+    uintptr_t aligned = (addr + (alignment - 1)) & ~((uintptr_t)alignment - 1);
+    return (void*)aligned;
+}
+
+static inline bool ptr_is_aligned(void *ptr, size_t alignment) {
+    assert((alignment != 0) && ((alignment & (alignment - 1)) == 0) && "alignment must be power of 2");
+    return (((uintptr_t)ptr) & (alignment - 1)) == 0;
 }
 
 static inline u32 fast_log2(u32 n) {

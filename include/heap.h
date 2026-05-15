@@ -1,23 +1,28 @@
 #pragma once
-#include "../include/utilities.h"
 
-#define TOTAL_BINS 39
+#include "arena.h"
 
-typedef struct Heap_Chunk Heap_Chunk;
 typedef struct Heap_Free_Block Heap_Free_Block;
-typedef struct Heap_Allocator Heap_Allocator;
 
+typedef struct Heap {
+    Arena arena;
+    Heap_Free_Block *free_list;
+    size_t used_end;
+    bool initialized;
+    bool owns_self;
+    bool registered;
+} Heap;
 
-struct Heap_Allocator {
-    Heap_Chunk *chunks;
-    Heap_Free_Block *bins[TOTAL_BINS];
-    u64 bin_bitmap;
-    size_t total_bytes_allocated;
+#define HEAP_DEFAULT_RESERVE_SIZE Megabytes(64)
+#define HEAP_INITIAL_COMMIT_SIZE Killobytes(64)
+#define HEAP_GROW_SIZE Killobytes(64)
 
-    void* (*heap_alloc) (Heap_Allocator*, u64 size);
-    void (*heap_free) (Heap_Allocator*, void *ptr);
-};
+bool heap_init(Heap *heap, size_t reserve_size);
+Heap *heap_create(size_t reserve_size);
+void heap_release(Heap *heap);
+void heap_destroy(Heap *heap);
 
-void heap_allocator_init();
-void* heap_alloc(size_t size);
+void* heap_alloc(Heap *heap, size_t size);
+void heap_free_to(Heap *heap, void *ptr);
 void heap_free(void *ptr);
+bool heap_owns(Heap *heap, void *ptr);

@@ -1,42 +1,43 @@
 #pragma once
 
 #include "utilities.h"
-
+#include "vm.h"
 
 typedef struct Arena {
+    VM_Region region;
     void *memory;
-    u64 capacity;
-    u64 alloc_pos;
-    u64 commit_pos;
-    bool static_size;
-    
-    struct Arena *next;
+    size_t capacity;
+    size_t alloc_pos;
+    size_t commit_pos;
+    size_t commit_granularity;
+    bool fixed_size;
+    bool owns_self;
+    bool registered;
 } Arena;
-
-#define ARENA_MAX_SIZE Gigabytes(1)
-#define ARENA_COMMIT_SIZE Killobytes(8)
-
-Arena* arena_create(void);
-Arena* arena_create_sized(u64 capacity); 
-void* arena_alloc(Arena *arena, u64 size);
-void* arena_alloc_zero(Arena *arena, u64 size);
-void arena_clear(Arena *arena);
-void* arena_push_array_sized(Arena *arena, u64 item_size, u64 item_count);
-
-#define arena_push_array(arena, item_type, count) \
-    arena_push_array_sized(arena, sizeof(item_type), count)
 
 typedef struct Arena_Temp {
     Arena *arena;
-    u64 pos;
+    size_t pos;
 } Arena_Temp;
 
-#define THREAD_ARENA_CAPACITY Megabytes(16)
+#define ARENA_DEFAULT_RESERVE_SIZE Megabytes(64)
+#define ARENA_DEFAULT_COMMIT_SIZE Killobytes(16)
 
-Arena_Temp get_scratch();
-void release_scratch(Arena_Temp scratch);
+bool arena_init(Arena *arena, size_t capacity, size_t initial_commit_size);
+Arena* arena_create(void);
+Arena* arena_create_custom(size_t capacity, size_t initial_commit_size, bool fixed_size);
+void arena_release(Arena *arena);
+void arena_destroy(Arena *arena);
 
-typedef struct Arena_Allocator {
-    Arena *arena_list;
-    u32 total_arenas;
-} Arena_Allocator;
+void* arena_alloc(Arena *arena, size_t size);
+void* arena_alloc_aligned(Arena *arena, size_t size, size_t alignment);
+void* arena_alloc_zero(Arena *arena, size_t size);
+void* arena_push_array_sized(Arena *arena, size_t item_size, size_t item_count);
+bool arena_commit_to(Arena *arena, size_t required_pos);
+void arena_clear(Arena *arena);
+
+Arena_Temp arena_temp_begin(Arena *arena);
+void arena_temp_end(Arena_Temp temp);
+
+#define arena_push_array(arena, item_type, count) \
+    arena_push_array_sized((arena), sizeof(item_type), (count))

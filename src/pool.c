@@ -1,332 +1,159 @@
 #include "../include/pool.h"
-#include "../include/utilities.h"
-#include "../include/backend_manager.h"
-#include <string.h>
+#include "../include/registry.h"
+
 #include <stdio.h>
-// #include <ctype.h>
-#include <stdbool.h>
-// #include <assert.h>
+#include <stdlib.h>
 
-#include <stddef.h>
-#include <unistd.h>
+struct Pool_Block {
+    Pool_Block *next;
+};
 
+static bool pool_grow(Pool *pool) {
+    size_t blocks_to_add = POOL_GROW_BLOCK_TARGET;
+    size_t page_size = vm_page_size();
 
-typedef struct Pool_Block {
-    struct Pool_Block *next;
-} Pool_Block;
-
-typedef struct Pool_Chunk {
-    struct Pool_Chunk *next;
-    struct Pool_Chunk *prev;
-
-    void *data_start;
-    Pool_Block *free_list;
-
-    size_t block_size;
-    size_t capacity; // Quantidade total de blocos
-    size_t used_count;
-
-    struct Pool *parent_pool;
-} Pool_Chunk;
-
-
-
-// DECLARAÇÕES
-void pool_get_memory(Pool *pool);
-Pool_Chunk *get_chunk(size_t size);
-Pool_Block *slice_pool_blocks(Pool_Chunk *chunk);
-u16 calculate_optimal_chunk_order(size_t block_size);
-static inline int get_pool_index_from_size(size_t size);
-void ensure_pool_allocator_initialized();
-
-static Pool_Allocator *g_pool_allocator = NULL;
-
-/* 
-==============================
-    FUNÇÕES PRINCIPAIS
-==============================
-*/
-
-Pool_Allocator *pool_allocator_create() {
-    void *root_base = backend_alloc(PAGE_SIZE, OWNER_POOL);
-    if (!root_base) return NULL;
-    Pool_Allocator *allocator = (Pool_Allocator*)root_base;
-    allocator->total_memory = 0;
-
-    // Init generic pools
-    size_t pool_block_size = MIN_ALLOCATION_SIZE;
-    size_t pool_alignment = 8;
-
-    for (size_t i = 0; i < MAX_GENERIC_POOLS; i++) {
-        Pool *current_pool = &allocator->generic_pools[i];
-        if (i != 0) pool_alignment = DEFAULT_ALIGNMENT;
-        current_pool->alignment = pool_alignment;
-        current_pool->block_size = pool_block_size;
-        current_pool->capacity = 0;
-        current_pool->head_chunk = NULL;
-        current_pool->active_chunk = NULL;
-        current_pool->chunk_order = calculate_optimal_chunk_order(pool_block_size);
-        pool_block_size *= 2;
+    if (pool->block_size * blocks_to_add < page_size) {
+        blocks_to_add = page_size / pool->block_size;
+        if (blocks_to_add == 0) blocks_to_add = 1;
     }
 
-    for (size_t i = 0; i < MAX_CUSTOM_POOLS; i++) {
-        Pool *current_pool = &allocator->custom_pools[i];
-        current_pool->alignment = DEFAULT_ALIGNMENT;
-        current_pool->block_size = 0;
-        current_pool->capacity = 0;
-        current_pool->head_chunk = NULL;
-        current_pool->active_chunk = NULL;
+    size_t bytes = blocks_to_add * pool->block_size;
+    void *memory = arena_alloc_aligned(&pool->arena, bytes, pool->alignment);
+    if (memory == NULL) {
+        return false;
     }
 
-    return allocator;
+    u8 *cursor = memory;
+    for (size_t i = 0; i < blocks_to_add; i++) {
+        Pool_Block *block = (Pool_Block*)cursor;
+        block->next = pool->free_list;
+        pool->free_list = block;
+        cursor += pool->block_size;
+    }
+
+    pool->total_blocks += blocks_to_add;
+    return true;
+}
+
+bool pool_init(Pool *pool, size_t block_size, size_t reserve_size) {
+    if (pool == NULL || block_size == 0) return false;
+
+    MemoryZeroStruct(pool, Pool);
+
+    size_t alignment = DEFAULT_ALIGNMENT;
+    if (block_size < sizeof(void*)) block_size = sizeof(void*);
+    block_size = align_size(block_size, alignment);
+
+    if (reserve_size == 0) reserve_size = POOL_DEFAULT_RESERVE_SIZE;
+
+    if (!arena_init(&pool->arena, reserve_size, POOL_DEFAULT_INITIAL_COMMIT_SIZE)) {
+        return false;
+    }
+
+    pool->block_size = block_size;
+    pool->alignment = alignment;
+    pool->initialized = true;
+
+    if (!registry_register(registry_global(), pool->arena.memory, pool->arena.capacity, REGISTRY_OWNER_POOL, pool)) {
+        arena_release(&pool->arena);
+        MemoryZeroStruct(pool, Pool);
+        return false;
+    }
+
+    pool->registered = true;
+
+    if (!pool_grow(pool)) {
+        pool_release(pool);
+        return false;
+    }
+
+    return true;
 }
 
 Pool *pool_create(size_t block_size) {
-    ensure_pool_allocator_initialized();
+    Pool *pool = calloc(1, sizeof(Pool));
+    if (pool == NULL) return NULL;
 
-    if (block_size > MAX_POOL_BLOCK_SIZE) {
-        fprintf(stderr, "Error [%s]: Requested size can't be larger than 512 bytes.\n", __func__);
-        return NULL;
-    }
-    
-    // Search for free custom pool
-    size_t alignment = (block_size < DEFAULT_ALIGNMENT) ? 8 : DEFAULT_ALIGNMENT;
-    size_t align_block_size = align_size(block_size, alignment);
-    size_t chunk_order = calculate_optimal_chunk_order(align_block_size);
-
-    for (size_t i = 0; i < MAX_CUSTOM_POOLS; i++) {
-        if (g_pool_allocator->custom_pools[i].capacity == 0) {
-            // Achou slot livre
-            Pool *pool = &g_pool_allocator->custom_pools[i];
-            
-            pool->chunk_order = chunk_order;
-            pool->alignment = alignment;
-            pool->block_size = align_block_size;
-            pool->capacity = 0;
-            pool_get_memory(pool);
-            return pool;
-        }
-    }
-
-    fprintf(stderr, "Error [%s]: Out of custom pools!\n", __func__);
-    return NULL;
-}
-
-void *pool_alloc(Pool *pool) {
-    if (pool == NULL) {
-        fprintf(stderr, "Error: Tried to allocate on invalid pool\n");
-        return NULL;
-    }
-    if (pool->active_chunk == NULL || pool->active_chunk->free_list == NULL) {
-        pool_get_memory(pool);
-    }
-
-    Pool_Chunk *selected_chunck = pool->active_chunk;
-    Pool_Block *block = selected_chunck->free_list;
-    selected_chunck->free_list = block->next;
-    selected_chunck->used_count++;
-
-    return (void*)block;
-}
-
-
-void pool_free(void *ptr) {
-    Page_Descriptor *chunk_descriptor = get_descriptor(ptr);
-    if (chunk_descriptor == NULL) return;
-
-    Pool_Chunk *owner_chunk = (Pool_Chunk*)chunk_descriptor->zone_header;
-
-    size_t chunk_byte_size = (1 << chunk_descriptor->order) * PAGE_SIZE;
-    assert(((ptr > (void*)owner_chunk) && (ptr < (void*)((u8*)owner_chunk + chunk_byte_size)))); // Sanity Check
-
-    Pool_Block *freed_block = (Pool_Block*)ptr; 
-    freed_block->next = owner_chunk->free_list;
-    owner_chunk->free_list = freed_block;
-    owner_chunk->used_count--;
-
-    // Verificar se chunk está vazio e devolve ao backend
-    if (owner_chunk->used_count == 0) {
-        Pool_Chunk *prev = owner_chunk->prev;
-        Pool_Chunk *next = owner_chunk->next;
-        if (prev == NULL) return;
-
-
-        f32 prev_usage_percentage =  (f32)prev->used_count / (f32)prev->capacity;
-        if (prev_usage_percentage >= CHUNK_USAGE_TRESHOLD) return;
-
-        prev->next = next;
-
-        if (next != NULL) {
-            next->prev = prev;
-        }
-
-        Pool *parent = owner_chunk->parent_pool;
-        if (parent->active_chunk == owner_chunk) {
-            parent->active_chunk = prev;
-        }
-
-        backend_free(owner_chunk);
-    }
-}
-
-void *palloc(size_t size) {
-    ensure_pool_allocator_initialized();
-
-    if (size == 0) return NULL;
-    if (size > MAX_POOL_BLOCK_SIZE) {
-        fprintf(stderr, "Error: Pool cannot allocate more than 512 bytes\n");
+    if (!pool_init(pool, block_size, POOL_DEFAULT_RESERVE_SIZE)) {
+        free(pool);
         return NULL;
     }
 
-    int index = get_pool_index_from_size(size);
+    pool->owns_self = true;
+    return pool;
+}
 
-    Pool *target_pool = &g_pool_allocator->generic_pools[index];
+void pool_release(Pool *pool) {
+    if (pool == NULL || !pool->initialized) return;
 
-    return pool_alloc(target_pool);
+    if (pool->registered) {
+        registry_unregister(registry_global(), pool->arena.memory, pool);
+        pool->registered = false;
+    }
+
+    arena_release(&pool->arena);
+    MemoryZeroStruct(pool, Pool);
 }
 
 void pool_destroy(Pool *pool) {
     if (pool == NULL) return;
 
-    Pool_Chunk *curr = pool->head_chunk;
-    
-    while (curr != NULL) {
-        Pool_Chunk *next_chunk = curr->next;
-        backend_free(curr);
-        curr = next_chunk;
+    bool owns_self = pool->owns_self;
+    pool_release(pool);
+
+    if (owns_self) {
+        free(pool);
+    }
+}
+
+void *pool_alloc(Pool *pool) {
+    if (pool == NULL || !pool->initialized) return NULL;
+
+    if (pool->free_list == NULL && !pool_grow(pool)) {
+        return NULL;
     }
 
-    pool->head_chunk = NULL;
-    pool->active_chunk = NULL;
-    
-    pool->capacity = 0;       // Marca o slot como "livre" no array do Allocator
-    pool->block_size = 0;
-    pool->chunk_order = 0;
-    pool->alignment = 0;
+    Pool_Block *block = pool->free_list;
+    pool->free_list = block->next;
+    pool->used_blocks++;
+    return block;
 }
 
+bool pool_owns(Pool *pool, void *ptr) {
+    if (pool == NULL || ptr == NULL || !pool->initialized) return false;
 
-/* 
-==============================
-FUNÇÕES AUXILIARES
-==============================
-*/
+    uintptr_t start = (uintptr_t)pool->arena.memory;
+    uintptr_t end = start + pool->arena.alloc_pos;
+    uintptr_t addr = (uintptr_t)ptr;
 
-
-Pool_Chunk *get_chunk(size_t size) {
-    return (Pool_Chunk*)backend_alloc(size, OWNER_POOL);
+    if (addr < start || addr >= end) return false;
+    return ((addr - start) % pool->block_size) == 0;
 }
 
-Pool_Block *slice_pool_blocks(Pool_Chunk *chunk) {
-    assert(chunk != NULL && "Invalid chunk pointer passed as argument");
+void pool_free_to(Pool *pool, void *ptr) {
+    if (ptr == NULL) return;
 
-    u8 *curr_ptr = chunk->data_start;
-    Pool_Block *fl_head = (Pool_Block*)curr_ptr;
-    
-    for (size_t i = 0; i < chunk->capacity - 1; i++) {
-        // fl_head[i].next = &fl_head[i+1];
-        Pool_Block *curr_block = (Pool_Block*)curr_ptr;
-        Pool_Block *next_block = (Pool_Block*)(curr_ptr + chunk->block_size);
-
-        curr_block->next = next_block;
-
-        curr_ptr += chunk->block_size;
-    }
-    Pool_Block *last_block = (Pool_Block*)curr_ptr;
-    last_block->next = NULL;
-
-    return fl_head;
-}
-
-void pool_get_memory(Pool *pool) {
-    Pool_Chunk *new_chunk = get_chunk(REQUEST_SIZE_FROM_ORDER(pool->chunk_order));
-    
-    if (new_chunk == NULL) {
-        fprintf(stderr, "Error: Could not allocate chunk\n");
+    if (!pool_owns(pool, ptr)) {
+        fprintf(stderr, "pool_free: pointer does not belong to pool\n");
+        assert(false && "pool_free received a pointer outside its pool");
         return;
     }
 
-    Page_Descriptor *chunk_desc = get_descriptor(new_chunk);
+    Pool_Block *block = (Pool_Block*)ptr;
+    block->next = pool->free_list;
+    pool->free_list = block;
+    if (pool->used_blocks > 0) {
+        pool->used_blocks--;
+    }
+}
 
-    size_t padding = align_size(sizeof(Pool_Chunk), DEFAULT_ALIGNMENT);
-    size_t chunk_capacity = (((1 << chunk_desc->order) * PAGE_SIZE) - padding) / pool->block_size;
-    pool->capacity += chunk_capacity;
-    
-    new_chunk->block_size = pool->block_size;
-    new_chunk->capacity = chunk_capacity;
-    new_chunk->used_count = 0;
-    new_chunk->data_start = (void*)((u8*)new_chunk + padding);
-    new_chunk->parent_pool = pool;
-
-    new_chunk->free_list = slice_pool_blocks(new_chunk);
-
-    // Inserir novo chunk na pool
-    Pool_Chunk *active = pool->active_chunk;
-
-    if (active == NULL) {
-        new_chunk->next = NULL;
-        new_chunk->prev = NULL;
-        pool->head_chunk = new_chunk;
-        pool->active_chunk = new_chunk;
+void pool_free(void *ptr) {
+    Registry_Entry *entry = registry_find(registry_global(), ptr);
+    if (entry == NULL || entry->kind != REGISTRY_OWNER_POOL) {
+        fprintf(stderr, "pool_free: pointer is not registered as a pool allocation\n");
+        assert(false && "pool_free requires a pool-owned pointer");
         return;
     }
 
-    new_chunk->next = active->next;
-    new_chunk->prev = active;
-
-    if (active->next) {
-        active->next->prev = new_chunk;
-    } 
-    active->next = new_chunk;
-
-    pool->active_chunk = new_chunk;
-}
-
-u16 calculate_optimal_chunk_order(size_t block_size) {
-    size_t header_size = sizeof(Pool_Chunk);
-    size_t target_count = TARGET_BLOCK_COUNT; 
-    size_t ideal_size = header_size + (block_size * target_count);
-    
-    if (ideal_size < MIN_CHUNK_SIZE) ideal_size = MIN_CHUNK_SIZE; // Tamanho mínimo da Pool é de 16KB
-    if (ideal_size > MAX_CHUNK_SIZE) ideal_size = MAX_CHUNK_SIZE;
-
-    size_t order = get_order(ideal_size);
-
-    if (order > MAX_BIN_ORDER) {
-        order = MAX_BIN_ORDER;
-    }
-
-    return (u16)order;
-}
-
-static inline int get_pool_index_from_size(size_t size) {
-    if (size > 512) return -1;
-    if (size < 8) return 0;
-    return fast_log2(round_up_pow2(size)) - 3;
-}
-
-int get_pool_index(Pool *p) {
-    if (p == NULL || g_pool_allocator == NULL) return -1;
-
-    Pool *start = g_pool_allocator->custom_pools;            
-    Pool *end   = start + MAX_CUSTOM_POOLS;      
-
-    if (p >= start && p < end) {
-        return (int)(p - start);
-    }
-
-    Pool *gen_start = g_pool_allocator->generic_pools;
-    Pool *gen_end   = gen_start + MAX_GENERIC_POOLS;
-
-    if (p >= gen_start && p < gen_end) {
-        return -2; 
-    }
-
-    return -1; 
-}
-
-void ensure_pool_allocator_initialized() {
-    if (g_pool_allocator == NULL) {
-        g_pool_allocator = pool_allocator_create();
-    }
+    pool_free_to((Pool*)entry->owner, ptr);
 }
